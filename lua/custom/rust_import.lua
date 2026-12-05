@@ -137,6 +137,32 @@ function M.build(doc_dir, crates)
   return entries
 end
 
+--- Expands a use tree like `nom::{a::b, c::{self, d}, e::*}` into the set
+--- `out` of full paths (`nom::a::b`, `nom::c`, `nom::c::d`, `nom::e::*`).
+function M.use_paths(prefix, tree, out)
+  tree = vim.trim(tree)
+  local head, body = tree:match '^([^{]*){(.*)}$'
+  if not head then
+    local path = tree:gsub('%s+as%s+.*$', '')
+    out[path == 'self' and prefix:gsub('::$', '') or prefix .. path] = true
+    return
+  end
+  local depth, start = 0, 1
+  for pos = 1, #body + 1 do
+    local c = body:sub(pos, pos)
+    if c == '{' then
+      depth = depth + 1
+    elseif c == '}' then
+      depth = depth - 1
+    elseif (c == ',' or c == '') and depth == 0 then
+      if body:sub(start, pos - 1):find '%S' then
+        M.use_paths(prefix .. head, body:sub(start, pos - 1), out)
+      end
+      start = pos + 1
+    end
+  end
+end
+
 --- Inserts `name` at (row, col) and adds `use <path>;` unless already there.
 function M.insert(buf, row, col, entry)
   vim.api.nvim_buf_set_text(buf, row - 1, col, row - 1, col, { entry.name })
@@ -144,26 +170,27 @@ function M.insert(buf, row, col, entry)
 
   -- ponytail: always a separate `use` line after the last top-level `use`;
   -- run rust-analyzer's "Merge imports" assist if you want it grouped.
-  local use_line = ('use %s;'):format(entry.path)
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local last, at = nil, 0
-  for i, line in ipairs(lines) do
-    if line == use_line then
-      return
-    end
+  local imported, at, i = {}, 0, 1
+  while i <= #lines do
+    local line = lines[i]
     if line:match '^use ' or line:match '^pub use ' then
-      last = i
-    elseif not last and (line:match '^#!%[' or line:match '^//!' or line:match '^extern crate ') then
+      local stmt = line
+      while not stmt:find(';', 1, true) and lines[i + 1] do
+        i = i + 1 -- multi-line `use a::{ ... };`
+        stmt = stmt .. lines[i]
+      end
+      M.use_paths('', stmt:gsub('^pub ', ''):gsub('^use ', ''):gsub(';.*$', ''), imported)
+      at = i
+    elseif at == 0 and (line:match '^#!%[' or line:match '^//!' or line:match '^extern crate ') then
       at = i
     end
+    i = i + 1
   end
-  if last then
-    at = last
-    while lines[at] and not lines[at]:find(';', 1, true) do
-      at = at + 1 -- multi-line `use a::{ ... };`
-    end
+  if imported[entry.path] or imported[entry.path:gsub('[^:]+$', '*')] then
+    return
   end
-  vim.api.nvim_buf_set_lines(buf, at, at, false, { use_line })
+  vim.api.nvim_buf_set_lines(buf, at, at, false, { ('use %s;'):format(entry.path) })
 end
 
 local cache = {} -- project root -> { stamp, entries, doc_ran }
